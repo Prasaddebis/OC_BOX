@@ -11,7 +11,7 @@ Idempotent GitHub Actions automation to provision an Oracle Cloud Infrastructure
 | **CPU** | `2` OCPUs |
 | **Memory** | `12` GB RAM |
 | **Boot Volume** | `150` GB |
-| **Networking** | Auto-creates/reuses a VCN (`oc-box-vcn`), Internet Gateway (`oc-box-igw`), public regional subnet (`oc-box-subnet`), and opens TCP port `22` (plus optional extra ports) |
+| **Networking** | Reuses your configured public subnet or creates a VCN, Internet Gateway, and subnet; allows inbound TCP port `22` |
 
 > OCI Always Free ARM limits allow up to **4 OCPUs**, **24 GB RAM**, and **200 GB** total block/boot storage per tenancy, so `2 OCPU / 12 GB / 150 GB` fits cleanly within Always Free limits.
 
@@ -19,7 +19,7 @@ Idempotent GitHub Actions automation to provision an Oracle Cloud Infrastructure
 
 - **Idempotent**: Checks whether an active (non-terminated) instance with the configured display name (`oc-box-ubuntu-2404` by default) already exists and exits cleanly with its Public IP.
 - **Multi-AD Capacity Retry**: Tries every Availability Domain in your home region and automatically retries on `Out of host capacity` errors.
-- **Scheduled + Manual Runs**: Runs every 15 minutes via `schedule` (skips cleanly if secrets aren't configured yet, and exits `0` on capacity exhaustion during scheduled runs) plus manual `workflow_dispatch` with customizable inputs and `dry_run` mode.
+- **Manual Provisioning**: Runs only when started from the GitHub Actions tab. It uses the fixed VM specification above and safely skips creating a duplicate if an active instance with the same name already exists.
 
 ## Setup Instructions
 
@@ -28,7 +28,7 @@ Idempotent GitHub Actions automation to provision an Oracle Cloud Infrastructure
 1. Log in to the **Oracle Cloud Console**.
 2. Open your **Profile** (top-right) → **My profile** (or **User Settings**) → **API keys** → **Add API key**.
 3. Choose **Generate API key pair**, download the **Private Key** (`.pem`), and click **Add**.
-4. Copy the configuration snippet shown by OCI (`user`, `tenancy`, `fingerprint`, `region`).
+4. Copy the configuration snippet shown by OCI (`user`, `tenancy`, `fingerprint`, `region`). This repo defaults to the Hyderabad region (`ap-hyderabad-1`); override it with the `OCI_REGION` repository variable if your OCI home region differs.
 
 ### 2. Generate an SSH Key Pair (if you don't already have one)
 
@@ -47,41 +47,34 @@ In your GitHub repository, go to **Settings → Secrets and variables → Action
 | `OCI_USER_OCID` | Yes | Your OCI User OCID (`ocid1.user.oc1..…`) |
 | `OCI_TENANCY_OCID` | Yes | Your OCI Tenancy OCID (`ocid1.tenancy.oc1..…`) |
 | `OCI_FINGERPRINT` | Yes | API key fingerprint (`aa:bb:cc:…`) |
-| `OCI_REGION` | Yes | Your OCI home region identifier (e.g. `us-ashburn-1`, `eu-frankfurt-1`, `ap-mumbai-1`) |
 | `OCI_PRIVATE_KEY` | Yes | Full PEM contents of your OCI API private key (multiline PEM or base64-encoded PEM) |
 | `SSH_PUBLIC_KEY` | Yes | OpenSSH public key (e.g. `ssh-ed25519 AAAA...`) for the `ubuntu` user |
 | `OCI_KEY_PASSPHRASE` | No | Passphrase if your OCI private key is encrypted |
 
 ### 4. Optional Repository Variables
 
-Under **Settings → Secrets and variables → Actions → Variables**, you can optionally override defaults for scheduled runs:
+Under **Settings → Secrets and variables → Actions → Variables**, add or optionally override:
 
 | Variable Name | Default | Description |
 | --- | --- | --- |
+| `OCI_REGION` | `ap-hyderabad-1` | OCI region identifier. Set this to your tenancy's home region if different. |
 | `OCI_COMPARTMENT_ID` | `OCI_TENANCY_OCID` | Target compartment OCID if not using root compartment |
-| `OCI_SUBNET_ID` | Auto-created | Existing public subnet OCID to reuse instead of auto-creating `oc-box-vcn` / `oc-box-subnet` |
-| `OCI_AVAILABILITY_DOMAIN` | All ADs in region | Pin a specific AD (e.g. `Uocm:US-ASHBURN-AD-1`) |
-| `OCI_IMAGE_ID` | Latest Ubuntu 24.04 | Pin a specific image OCID |
-| `VM_DISPLAY_NAME` | `oc-box-ubuntu-2404` | Instance display name |
-| `VM_OCPUS` | `2` | OCPU count |
-| `VM_MEMORY_GB` | `12` | RAM in GB |
-| `VM_BOOT_VOLUME_GB` | `150` | Boot volume size in GB |
-| `OPEN_TCP_PORTS` | `""` | Extra comma-separated inbound TCP ports (e.g. `80,443`); port `22` is always open |
-| `MAX_ATTEMPTS` | `3` | Retry attempts per run |
-| `RETRY_DELAY_SECONDS` | `60` | Delay between attempts in seconds |
+| `OCI_SUBNET_ID` | Auto-created | For your existing VCN, set its **public subnet OCID** here. Otherwise the workflow creates and uses its own VCN/subnet. |
+| `OCI_AVAILABILITY_DOMAIN` | Auto-discovered | Optionally pin the exact AD name returned by OCI in your region; otherwise the workflow discovers and tries available ADs. |
 
 ## Running the Workflow
 
 1. Go to **Actions → Provision OCI Free Tier Ubuntu VM**.
-2. Click **Run workflow** (tip: run once with **`dry_run = true`** to verify your credentials, region, and Canonical Ubuntu 24.04 ARM image lookup).
-3. Run with `dry_run = false` to launch the VM, or let the 15-minute `schedule` keep retrying automatically until Oracle capacity becomes available.
-4. Once created, check the workflow run's **Summary** tab for the Public IP and SSH command:
+2. Click **Run workflow** to create the VM.
+3. Check the workflow run's **Summary** tab for the Public IP and SSH command:
 
 ```bash
 ssh -i ~/.ssh/oci_oc_box ubuntu@<PUBLIC_IP>
 ```
 
-5. After the VM is running, you can optionally remove or comment out the `schedule:` block in `.github/workflows/provision-oci-vm.yml` (or disable the workflow in the GitHub Actions UI).
+### Using an Existing Hyderabad VCN
+
+The VM must be launched into a subnet, not directly into a VCN. In **Settings → Secrets and variables → Actions → Variables**, set `OCI_SUBNET_ID` to the OCID of a **public subnet inside your VCN**. That subnet needs an Internet Gateway route, a public IP-enabled configuration, and an ingress rule allowing TCP port 22. Leave `OCI_AVAILABILITY_DOMAIN` unset to let the script discover the Hyderabad AD name; the AD identifier may include a tenancy-specific prefix, so do not copy Mumbai's AD value from other guides.
 
 ## Local Testing
 

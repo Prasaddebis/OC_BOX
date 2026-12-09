@@ -2,129 +2,37 @@ name: Provision OCI Free Tier Ubuntu VM
 
 on:
   workflow_dispatch:
-    inputs:
-      vm_display_name:
-        description: "OCI instance display name"
-        required: false
-        default: "oc-box-ubuntu-2404"
-      ocpus:
-        description: "Number of OCPUs (Always Free max total: 4)"
-        required: false
-        default: "2"
-      memory_gb:
-        description: "Memory in GB (Always Free max total: 24)"
-        required: false
-        default: "12"
-      boot_volume_gb:
-        description: "Boot volume size in GB (min 50, Always Free max total: 200)"
-        required: false
-        default: "150"
-      open_tcp_ports:
-        description: "Extra comma-separated inbound TCP ports (port 22 is always open), e.g. 80,443"
-        required: false
-        default: ""
-      max_attempts:
-        description: "Capacity retry attempts per workflow run"
-        required: false
-        default: "3"
-      retry_delay_seconds:
-        description: "Seconds to wait between capacity retry attempts"
-        required: false
-        default: "60"
-      dry_run:
-        description: "Validate OCI credentials and image lookup without creating resources"
-        type: boolean
-        required: false
-        default: false
-  schedule:
-    # Retries every 15 minutes until the VM is provisioned (idempotent no-op once created).
-    - cron: "*/15 * * * *"
+
+permissions:
+  contents: read
 
 concurrency:
   group: provision-oci-vm
   cancel-in-progress: false
 
-permissions:
-  contents: read
-
 jobs:
   provision:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
     steps:
-      - name: Check required OCI secrets
-        id: check_secrets
-        env:
-          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
-          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
-          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
-          OCI_REGION: ${{ secrets.OCI_REGION }}
-          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
-          SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
-        run: |
-          missing=""
-          for var_name in OCI_USER_OCID OCI_TENANCY_OCID OCI_FINGERPRINT OCI_REGION OCI_PRIVATE_KEY SSH_PUBLIC_KEY; do
-            if [ -z "${!var_name}" ]; then
-              missing="$missing $var_name"
-            fi
-          done
-          if [ -n "$missing" ]; then
-            echo "configured=false" >> "$GITHUB_OUTPUT"
-            {
-              echo "## OCI Secrets Not Configured Yet"
-              echo ""
-              echo "Missing GitHub Actions secrets:$missing"
-              echo ""
-              echo "Configure them in **Settings → Secrets and variables → Actions** (see \`README.md\`)."
-            } >> "$GITHUB_STEP_SUMMARY"
-            if [ "${{ github.event_name }}" != "schedule" ]; then
-              echo "Missing required secrets:$missing" >&2
-              exit 1
-            fi
-            echo "Skipping scheduled run until required secrets are configured."
-          else
-            echo "configured=true" >> "$GITHUB_OUTPUT"
-          fi
+      - uses: actions/checkout@v4
 
-      - name: Checkout repository
-        if: steps.check_secrets.outputs.configured == 'true'
-        uses: actions/checkout@v4
-
-      - name: Set up Python 3.12
-        if: steps.check_secrets.outputs.configured == 'true'
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: "pip"
 
       - name: Install dependencies
-        if: steps.check_secrets.outputs.configured == 'true'
-        run: python -m pip install --upgrade pip && pip install -r requirements.txt
+        run: python -m pip install -r requirements.txt
 
-      - name: Provision OCI Ubuntu 24.04 ARM VM
-        if: steps.check_secrets.outputs.configured == 'true'
+      - name: Provision VM
         env:
           OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
           OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
           OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
-          OCI_REGION: ${{ secrets.OCI_REGION }}
           OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
           OCI_KEY_PASSPHRASE: ${{ secrets.OCI_KEY_PASSPHRASE }}
           SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
+          OCI_REGION: ${{ vars.OCI_REGION || secrets.OCI_REGION || 'ap-hyderabad-1' }}
           OCI_COMPARTMENT_ID: ${{ vars.OCI_COMPARTMENT_ID }}
           OCI_SUBNET_ID: ${{ vars.OCI_SUBNET_ID }}
           OCI_AVAILABILITY_DOMAIN: ${{ vars.OCI_AVAILABILITY_DOMAIN }}
-          OCI_IMAGE_ID: ${{ vars.OCI_IMAGE_ID }}
-          VM_DISPLAY_NAME: ${{ inputs.vm_display_name || vars.VM_DISPLAY_NAME || 'oc-box-ubuntu-2404' }}
-          VM_SHAPE: "VM.Standard.A1.Flex"
-          VM_OS: "Canonical Ubuntu"
-          VM_OS_VERSION: "24.04"
-          VM_OCPUS: ${{ inputs.ocpus || vars.VM_OCPUS || '2' }}
-          VM_MEMORY_GB: ${{ inputs.memory_gb || vars.VM_MEMORY_GB || '12' }}
-          VM_BOOT_VOLUME_GB: ${{ inputs.boot_volume_gb || vars.VM_BOOT_VOLUME_GB || '150' }}
-          OPEN_TCP_PORTS: ${{ inputs.open_tcp_ports || vars.OPEN_TCP_PORTS || '' }}
-          MAX_ATTEMPTS: ${{ inputs.max_attempts || vars.MAX_ATTEMPTS || '3' }}
-          RETRY_DELAY_SECONDS: ${{ inputs.retry_delay_seconds || vars.RETRY_DELAY_SECONDS || '60' }}
-          DRY_RUN: ${{ inputs.dry_run || 'false' }}
-          FAIL_ON_NO_CAPACITY: ${{ vars.FAIL_ON_NO_CAPACITY || (github.event_name == 'schedule' && 'false' || 'true') }}
         run: python -m scripts.provision_vm
