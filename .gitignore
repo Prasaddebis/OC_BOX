@@ -1,0 +1,29 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv*/
+venv/
+env/
+
+# Local secrets & OCI credentials (never commit these!)
+.env
+.env.*
+*.pem
+*.key
+*.pub
+oci_config
+config
+
+# Testing & caches
+.pytest_cache/
+.coverage
+htmlcov/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
