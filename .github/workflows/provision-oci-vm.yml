@@ -2,6 +2,8 @@ name: Provision OCI Free Tier Ubuntu VM
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "*/15 * * * *"
 
 permissions:
   contents: read
@@ -35,4 +37,5 @@ jobs:
           OCI_COMPARTMENT_ID: ${{ vars.OCI_COMPARTMENT_ID }}
           OCI_SUBNET_ID: ${{ vars.OCI_SUBNET_ID }}
           OCI_AVAILABILITY_DOMAIN: ${{ vars.OCI_AVAILABILITY_DOMAIN }}
+          FAIL_ON_NO_CAPACITY: ${{ github.event_name == 'schedule' && 'false' || 'true' }}
         run: python -m scripts.provision_vm

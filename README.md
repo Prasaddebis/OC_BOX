@@ -19,7 +19,7 @@ Idempotent GitHub Actions automation to provision an Oracle Cloud Infrastructure
 
 - **Idempotent**: Checks whether an active (non-terminated) instance with the configured display name (`oc-box-ubuntu-2404` by default) already exists and exits cleanly with its Public IP.
 - **Multi-AD Capacity Retry**: Tries every Availability Domain in your home region and automatically retries on `Out of host capacity` errors.
-- **Manual Provisioning**: Runs only when started from the GitHub Actions tab. It uses the fixed VM specification above and safely skips creating a duplicate if an active instance with the same name already exists.
+- **Automatic Retries**: Runs every 15 minutes and makes up to three capacity attempts per run. It safely skips creation once an active instance with the configured name exists. You can also start a run manually from the Actions tab.
 
 ## Setup Instructions
 
@@ -64,9 +64,9 @@ Under **Settings → Secrets and variables → Actions → Variables**, add or o
 
 ## Running the Workflow
 
-1. Go to **Actions → Provision OCI Free Tier Ubuntu VM**.
-2. Click **Run workflow** to create the VM.
-3. Check the workflow run's **Summary** tab for the Public IP and SSH command:
+1. Make sure the workflow is on your repository's default branch; scheduled workflows only run from the default branch.
+2. The workflow will retry automatically every 15 minutes. To start immediately, go to **Actions → Provision OCI Free Tier Ubuntu VM → Run workflow**.
+3. Check the successful workflow run's **Summary** tab for the Public IP and SSH command:
 
 ```bash
 ssh -i ~/.ssh/oci_oc_box ubuntu@<PUBLIC_IP>
@@ -75,6 +75,8 @@ ssh -i ~/.ssh/oci_oc_box ubuntu@<PUBLIC_IP>
 ### Using an Existing Hyderabad VCN
 
 The VM must be launched into a subnet, not directly into a VCN. In **Settings → Secrets and variables → Actions → Variables**, set `OCI_SUBNET_ID` to the OCID of a **public subnet inside your VCN**. That subnet needs an Internet Gateway route, a public IP-enabled configuration, and an ingress rule allowing TCP port 22. Leave `OCI_AVAILABILITY_DOMAIN` unset to let the script discover the Hyderabad AD name; the AD identifier may include a tenancy-specific prefix, so do not copy Mumbai's AD value from other guides.
+
+The schedule keeps running after the VM is created, but subsequent runs detect the existing instance and do not launch another. Disable the workflow in the Actions tab when you no longer want those no-op checks.
 
 ## Local Testing
 
