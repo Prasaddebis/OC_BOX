@@ -3,11 +3,12 @@ from __future__ import annotations
 import base64
 import logging
 import os
+import random
 import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import oci
 from oci.core.models import (
@@ -26,7 +27,7 @@ from oci.core.models import (
     UpdateSecurityListDetails,
     EgressSecurityRule,
 )
-from oci.exceptions import ServiceError
+from oci.exceptions import MaximumWaitTimeExceeded, ServiceError
 
 LOG = logging.getLogger("oc_box")
 
@@ -134,14 +135,25 @@ def validate_ssh_public_key(raw_key: str) -> str:
 
 
 def build_oci_config(env: Mapping[str, str]) -> dict[str, Any]:
+    private_key = env.get("OCI_PRIVATE_KEY", "").strip()
+    private_key_file = env.get("OCI_PRIVATE_KEY_FILE", "").strip()
+    if private_key and private_key_file:
+        raise ValueError("Set only one of OCI_PRIVATE_KEY or OCI_PRIVATE_KEY_FILE.")
+    if private_key_file:
+        try:
+            private_key = Path(private_key_file).read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ValueError(f"Unable to read OCI_PRIVATE_KEY_FILE: {exc}") from exc
+
     required_vars = (
         "OCI_USER_OCID",
         "OCI_TENANCY_OCID",
         "OCI_FINGERPRINT",
         "OCI_REGION",
-        "OCI_PRIVATE_KEY",
     )
     missing = [name for name in required_vars if not env.get(name, "").strip()]
+    if not private_key:
+        missing.append("OCI_PRIVATE_KEY or OCI_PRIVATE_KEY_FILE")
     if missing:
         raise ValueError(f"Missing required environment variables: {', '.join(missing)}")
 
@@ -150,7 +162,7 @@ def build_oci_config(env: Mapping[str, str]) -> dict[str, Any]:
         "tenancy": env["OCI_TENANCY_OCID"].strip(),
         "fingerprint": env["OCI_FINGERPRINT"].strip(),
         "region": env["OCI_REGION"].strip(),
-        "key_content": normalize_private_key(env["OCI_PRIVATE_KEY"]),
+        "key_content": normalize_private_key(private_key),
     }
     passphrase = env.get("OCI_KEY_PASSPHRASE", "").strip()
     if passphrase:
@@ -508,9 +520,11 @@ def build_launch_details(
     availability_domain: str,
     subnet_id: str,
     image_id: str,
+    fault_domain: str | None = None,
 ) -> LaunchInstanceDetails:
     return LaunchInstanceDetails(
         availability_domain=availability_domain,
+        fault_domain=fault_domain,
         compartment_id=settings.compartment_id,
         display_name=settings.vm_display_name,
         shape=settings.shape,
@@ -573,7 +587,12 @@ def provision(
     network_client: oci.core.VirtualNetworkClient,
     identity_client: oci.identity.IdentityClient,
     sleep_fn: Any = time.sleep,
+    progress_fn: Callable[[str, str, Mapping[str, str] | None], None] | None = None,
 ) -> int:
+    def report(event: str, message: str, details: Mapping[str, str] | None = None) -> None:
+        if progress_fn is not None:
+            progress_fn(event, message, details)
+
     existing = find_existing_instance(
         compute_client,
         settings.compartment_id,
@@ -593,6 +612,16 @@ def provision(
             existing.lifecycle_state,
             pub_ip,
         )
+        report(
+            "complete",
+            f"Existing VM found: {existing.display_name} ({existing.lifecycle_state}).",
+            {
+                "instance_id": existing.id,
+                "public_ip": pub_ip or "",
+                "private_ip": priv_ip or "",
+                "lifecycle_state": existing.lifecycle_state,
+            },
+        )
         write_step_summary(
             _format_summary(
                 "OCI VM Already Exists (No Action Needed)",
@@ -603,7 +632,7 @@ def provision(
                 lifecycle_state=existing.lifecycle_state,
                 public_ip=pub_ip,
                 private_ip=priv_ip,
-                notes="You can disable the scheduled cron trigger in `.github/workflows/provision-oci-vm.yml` now that the VM is provisioned.",
+                notes="Provisioning is complete. You can stop the Render service if you no longer need it.",
             )
         )
         return 0
@@ -629,6 +658,7 @@ def provision(
 
     if settings.dry_run:
         LOG.info("DRY_RUN=true: skipping network creation and instance launch.")
+        report("complete", "Dry run completed; no OCI resources were created.")
         write_step_summary(
             _format_summary(
                 "OCI Dry Run Succeeded",
@@ -652,8 +682,14 @@ def provision(
     for attempt in range(1, settings.max_attempts + 1):
         LOG.info("Provision attempt %d/%d", attempt, settings.max_attempts)
         for ad in ads:
-            LOG.info("Trying launch_instance in AD %s...", ad)
-            details = build_launch_details(settings, ad, subnet_id, image.id)
+            fault_domain = random.choice(("FAULT-DOMAIN-1", "FAULT-DOMAIN-2", "FAULT-DOMAIN-3"))
+            LOG.info("Trying launch_instance in AD %s, %s...", ad, fault_domain)
+            report(
+                "attempt",
+                f"Attempting launch in {ad}, {fault_domain}.",
+                {"availability_domain": ad, "fault_domain": fault_domain},
+            )
+            details = build_launch_details(settings, ad, subnet_id, image.id, fault_domain)
             try:
                 launched = compute_client.launch_instance(details).data
             except ServiceError as exc:
@@ -665,6 +701,11 @@ def provision(
                         exc.status,
                         exc.code,
                         exc.message,
+                    )
+                    report(
+                        "capacity",
+                        f"Capacity/transient error in {ad}: {exc.message}",
+                        {"availability_domain": ad, "status": str(exc.status), "code": exc.code or ""},
                     )
                     continue
                 LOG.error(
@@ -680,13 +721,31 @@ def provision(
                 launched.id,
                 ad,
             )
-            instance = oci.wait_until(
-                compute_client,
-                compute_client.get_instance(launched.id),
-                "lifecycle_state",
-                "RUNNING",
-                max_wait_seconds=300,
-            ).data
+            report(
+                "launch_accepted",
+                f"OCI accepted the launch request in {ad}; waiting for the VM to become RUNNING.",
+                {"instance_id": launched.id, "availability_domain": ad},
+            )
+            try:
+                instance = oci.wait_until(
+                    compute_client,
+                    compute_client.get_instance(launched.id),
+                    "lifecycle_state",
+                    "RUNNING",
+                    max_wait_seconds=300,
+                ).data
+            except MaximumWaitTimeExceeded:
+                latest = compute_client.get_instance(launched.id).data
+                if latest.lifecycle_state not in TERMINATED_STATES:
+                    raise
+                LOG.warning("OCI terminated the accepted launch %s before it became RUNNING.", launched.id)
+                report(
+                    "false_start",
+                    f"OCI terminated the launch in {ad} before it became RUNNING.",
+                    {"instance_id": launched.id, "availability_domain": ad},
+                )
+                sleep_fn(300)
+                continue
             pub_ip, priv_ip = get_instance_ips(
                 compute_client,
                 network_client,
@@ -698,6 +757,17 @@ def provision(
                 instance.id,
                 pub_ip,
                 priv_ip,
+            )
+            report(
+                "complete",
+                f"VM is RUNNING in {ad}.",
+                {
+                    "instance_id": instance.id,
+                    "availability_domain": ad,
+                    "public_ip": pub_ip or "",
+                    "private_ip": priv_ip or "",
+                    "lifecycle_state": instance.lifecycle_state,
+                },
             )
             write_step_summary(
                 _format_summary(
@@ -725,9 +795,14 @@ def provision(
         len(ads),
         err_detail,
     )
+    report(
+        "capacity_exhausted",
+        f"All {settings.max_attempts} configured attempt cycle(s) hit capacity errors.",
+        {"message": err_detail},
+    )
     write_step_summary(
         _format_summary(
-            "OCI Out of Host Capacity (Will Retry on Next Run)",
+            "OCI Out of Host Capacity (Will Retry on Next Cycle)",
             settings,
             image_name=image.display_name,
             image_id=image.id,

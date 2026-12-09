@@ -1,84 +1,69 @@
-# OC_BOX — Oracle Cloud Free Tier Ubuntu 24.04 ARM VM via GitHub Actions
+# OC_BOX — Oracle Cloud Free Tier Ubuntu 24.04 ARM VM
 
-Idempotent GitHub Actions automation to provision an Oracle Cloud Infrastructure (OCI) **Always Free** Ampere ARM virtual machine using the official OCI Python SDK.
+OC_BOX is a feature-compatible implementation of the linked Render-based OCI provisioner, adapted for Hyderabad and Canonical Ubuntu 24.04. It provides a live Flask dashboard, continuous retries, randomized fault-domain selection, and optional Telegram notifications. A single-worker web service is designed to run on Render; GitHub Actions remains only for CI tests.
 
-## Default VM Specification
+## VM specification
 
 | Setting | Value |
 | --- | --- |
-| **OS Image** | `Canonical Ubuntu` `24.04` LTS (`aarch64`, auto-resolved to latest in region) |
-| **Shape** | `VM.Standard.A1.Flex` (Ampere ARM) |
-| **CPU** | `2` OCPUs |
-| **Memory** | `12` GB RAM |
-| **Boot Volume** | `150` GB |
-| **Networking** | Reuses your configured public subnet or creates a VCN, Internet Gateway, and subnet; allows inbound TCP port `22` |
+| OS image | Canonical Ubuntu 24.04 LTS, aarch64 |
+| Shape | `VM.Standard.A1.Flex` |
+| CPU and memory | 2 OCPUs, 12 GB RAM |
+| Boot volume | 150 GB |
+| Region | `ap-hyderabad-1` by default |
 
-> OCI Always Free ARM limits allow up to **4 OCPUs**, **24 GB RAM**, and **200 GB** total block/boot storage per tenancy, so `2 OCPU / 12 GB / 150 GB` fits cleanly within Always Free limits.
+The provisioner discovers the region's availability domains, chooses a fault domain for each launch attempt, and checks for an existing non-terminated VM named `oc-box-ubuntu-2404` before launching. On capacity errors it retries every 120 seconds by default; rate-limit responses use a separate 300-second delay. Once a VM is found or created, the service stops retrying.
 
-## Features
+## Deploy as a Render web service
 
-- **Idempotent**: Checks whether an active (non-terminated) instance with the configured display name (`oc-box-ubuntu-2404` by default) already exists and exits cleanly with its Public IP.
-- **Multi-AD Capacity Retry**: Tries every Availability Domain in your home region and automatically retries on `Out of host capacity` errors.
-- **Automatic Retries**: Runs every 15 minutes and makes up to three capacity attempts per run. It safely skips creation once an active instance with the configured name exists. You can also start a run manually from the Actions tab.
+1. Push this repository to GitHub and create a Render account.
+2. In Render, choose **New → Blueprint**, select this repository, and apply the included `render.yaml`. Alternatively, create a Python web service with build command `pip install -r requirements.txt`, start command `gunicorn --workers 1 --threads 4 app:app`, and health check path `/healthz`.
+3. Add the required OCI and SSH values in the Render service's **Environment** settings:
 
-## Setup Instructions
+   | Variable | Required | Value |
+   | --- | --- | --- |
+   | `OCI_USER_OCID` | Yes | OCI user OCID |
+   | `OCI_TENANCY_OCID` | Yes | OCI tenancy OCID |
+   | `OCI_FINGERPRINT` | Yes | OCI API key fingerprint |
+   | `OCI_REGION` | Yes | `ap-hyderabad-1` for Hyderabad |
+   | `OCI_PRIVATE_KEY` | Yes* | Full OCI API private key PEM |
+   | `SSH_PUBLIC_KEY` | Yes | Full OpenSSH public key for the VM's `ubuntu` user |
+   | `OCI_KEY_PASSPHRASE` | No | Passphrase if the OCI API key is encrypted |
+   | `OCI_COMPARTMENT_ID` | No | Compartment OCID; defaults to the tenancy OCID |
+   | `OCI_SUBNET_ID` | No | Existing **public subnet** OCID; otherwise the script creates a VCN and subnet |
+   | `OCI_AVAILABILITY_DOMAIN` | No | Pin one AD; otherwise ADs are discovered automatically |
+   | `SERVICE_RETRY_DELAY_SECONDS` | No | Delay between full capacity cycles; defaults to `120` |
+   | `RATE_LIMIT_DELAY_SECONDS` | No | Delay after OCI rate limiting; defaults to `300` |
+   | `TELEGRAM_BOT_TOKEN` | No | Telegram bot token for start and success notifications |
+   | `TELEGRAM_CHAT_ID` | No | Telegram chat receiving notifications; set with the bot token |
 
-### 1. Create an OCI API Key
+   *For the private key, either set `OCI_PRIVATE_KEY` to the PEM contents, or add it as a Render secret file and set `OCI_PRIVATE_KEY_FILE` to that file's path. Do not set both.
 
-1. Log in to the **Oracle Cloud Console**.
-2. Open your **Profile** (top-right) → **My profile** (or **User Settings**) → **API keys** → **Add API key**.
-3. Choose **Generate API key pair**, download the **Private Key** (`.pem`), and click **Add**.
-4. Copy the configuration snippet shown by OCI (`user`, `tenancy`, `fingerprint`, `region`). This repo defaults to the Hyderabad region (`ap-hyderabad-1`); override it with the `OCI_REGION` repository variable if your OCI home region differs.
+4. Deploy the service. The dashboard at `/` shows live attempts, capacity failures, false starts, VM status, and recent activity. `/api/state` returns JSON, and `/healthz` is the health-check endpoint. Check the Render service logs for detailed OCI messages or configuration errors.
+5. If desired and permitted by your hosting plan, configure an external uptime monitor to request `https://<your-service>.onrender.com/healthz`. Free hosting can sleep or be interrupted, so continuous uptime is not guaranteed; follow Render's current usage policies.
 
-### 2. Generate an SSH Key Pair (if you don't already have one)
+The web process is configured with **one Gunicorn worker** so only one in-process provisioning loop is started. The existing-instance check also prevents relaunching after a restart once OCI reports the VM.
 
-```bash
-ssh-keygen -t ed25519 -C "oci-ubuntu-2404" -f ~/.ssh/oci_oc_box
+## Networking
+
+When using `OCI_SUBNET_ID`, use a public subnet with an Internet Gateway route, public IP assignment enabled, and an ingress rule allowing TCP port 22. Supply the subnet OCID—not the VCN OCID. Without it, OC_BOX creates or reuses its own VCN, Internet Gateway, route, security list, and subnet.
+
+## SSH
+
+Generate a key pair if needed:
+
+```powershell
+ssh-keygen -t ed25519 -C "oci-ubuntu-2404" -f "$env:USERPROFILE\.ssh\oci_oc_box"
+Get-Content "$env:USERPROFILE\.ssh\oci_oc_box.pub"
 ```
 
-Copy the contents of `~/.ssh/oci_oc_box.pub` for `SSH_PUBLIC_KEY`.
+Set the complete `.pub` line as `SSH_PUBLIC_KEY`. After provisioning, connect with:
 
-### 3. Add GitHub Repository Secrets
-
-In your GitHub repository, go to **Settings → Secrets and variables → Actions → Secrets** and add:
-
-| Secret Name | Required | Description |
-| --- | --- | --- |
-| `OCI_USER_OCID` | Yes | Your OCI User OCID (`ocid1.user.oc1..…`) |
-| `OCI_TENANCY_OCID` | Yes | Your OCI Tenancy OCID (`ocid1.tenancy.oc1..…`) |
-| `OCI_FINGERPRINT` | Yes | API key fingerprint (`aa:bb:cc:…`) |
-| `OCI_PRIVATE_KEY` | Yes | Full PEM contents of your OCI API private key (multiline PEM or base64-encoded PEM) |
-| `SSH_PUBLIC_KEY` | Yes | OpenSSH public key (e.g. `ssh-ed25519 AAAA...`) for the `ubuntu` user |
-| `OCI_KEY_PASSPHRASE` | No | Passphrase if your OCI private key is encrypted |
-
-### 4. Optional Repository Variables
-
-Under **Settings → Secrets and variables → Actions → Variables**, add or optionally override:
-
-| Variable Name | Default | Description |
-| --- | --- | --- |
-| `OCI_REGION` | `ap-hyderabad-1` | OCI region identifier. Set this to your tenancy's home region if different. |
-| `OCI_COMPARTMENT_ID` | `OCI_TENANCY_OCID` | Target compartment OCID if not using root compartment |
-| `OCI_SUBNET_ID` | Auto-created | For your existing VCN, set its **public subnet OCID** here. Otherwise the workflow creates and uses its own VCN/subnet. |
-| `OCI_AVAILABILITY_DOMAIN` | Auto-discovered | Optionally pin the exact AD name returned by OCI in your region; otherwise the workflow discovers and tries available ADs. |
-
-## Running the Workflow
-
-1. Make sure the workflow is on your repository's default branch; scheduled workflows only run from the default branch.
-2. The workflow will retry automatically every 15 minutes. To start immediately, go to **Actions → Provision OCI Free Tier Ubuntu VM → Run workflow**.
-3. Check the successful workflow run's **Summary** tab for the Public IP and SSH command:
-
-```bash
-ssh -i ~/.ssh/oci_oc_box ubuntu@<PUBLIC_IP>
+```powershell
+ssh -i "$env:USERPROFILE\.ssh\oci_oc_box" ubuntu@<PUBLIC_IP>
 ```
 
-### Using an Existing Hyderabad VCN
-
-The VM must be launched into a subnet, not directly into a VCN. In **Settings → Secrets and variables → Actions → Variables**, set `OCI_SUBNET_ID` to the OCID of a **public subnet inside your VCN**. That subnet needs an Internet Gateway route, a public IP-enabled configuration, and an ingress rule allowing TCP port 22. Leave `OCI_AVAILABILITY_DOMAIN` unset to let the script discover the Hyderabad AD name; the AD identifier may include a tenancy-specific prefix, so do not copy Mumbai's AD value from other guides.
-
-The schedule keeps running after the VM is created, but subsequent runs detect the existing instance and do not launch another. Disable the workflow in the Actions tab when you no longer want those no-op checks.
-
-## Local Testing
+## Local tests
 
 ```bash
 python -m pip install -r requirements.txt

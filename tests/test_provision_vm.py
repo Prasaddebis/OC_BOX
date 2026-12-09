@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import base64
+import os
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from oci.exceptions import ServiceError
+from oci.exceptions import MaximumWaitTimeExceeded, ServiceError
 
 from scripts.provision_vm import (
     ProvisionSettings,
@@ -74,6 +76,17 @@ class ConfigAndSettingsTests(OciTestCase):
         with self.assertRaises(ValueError):
             build_oci_config(env)
 
+    def test_build_oci_config_reads_private_key_file(self) -> None:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False) as key_file:
+            key_file.write(SAMPLE_PEM)
+            key_path = key_file.name
+        self.addCleanup(os.unlink, key_path)
+
+        env = {key: value for key, value in BASE_ENV.items() if key != "OCI_PRIVATE_KEY"}
+        env["OCI_PRIVATE_KEY_FILE"] = key_path
+        config = build_oci_config(env)
+        self.assertEqual(config["key_content"], SAMPLE_PEM)
+
     def test_load_settings_defaults_match_requested_free_tier_spec(self) -> None:
         settings = load_settings(BASE_ENV)
         self.assertEqual(settings.shape, "VM.Standard.A1.Flex")
@@ -124,6 +137,7 @@ class ImageAndLaunchDetailsTests(OciTestCase):
             availability_domain="Uocm:US-ASHBURN-AD-1",
             subnet_id="ocid1.subnet.oc1..test",
             image_id="ocid1.image.oc1..ubuntu2404",
+            fault_domain="FAULT-DOMAIN-2",
         )
         self.assertEqual(details.shape, "VM.Standard.A1.Flex")
         self.assertEqual(details.shape_config.ocpus, 2.0)
@@ -131,6 +145,7 @@ class ImageAndLaunchDetailsTests(OciTestCase):
         self.assertEqual(details.source_details.boot_volume_size_in_gbs, 150)
         self.assertEqual(details.source_details.image_id, "ocid1.image.oc1..ubuntu2404")
         self.assertEqual(details.metadata["ssh_authorized_keys"], settings.ssh_public_key)
+        self.assertEqual(details.fault_domain, "FAULT-DOMAIN-2")
 
 
 class ProvisionFlowTests(OciTestCase):
@@ -209,14 +224,32 @@ class ProvisionFlowTests(OciTestCase):
         )
 
         settings = load_settings({**BASE_ENV, "OCI_SUBNET_ID": "ocid1.subnet.1"})
-        with patch("scripts.provision_vm.oci.wait_until", return_value=_resp(running)):
-            code = provision(settings, compute, network, identity, sleep_fn=lambda _: None)
+        events = []
+        with (
+            patch("scripts.provision_vm.oci.wait_until", return_value=_resp(running)),
+            patch("scripts.provision_vm.random.choice", return_value="FAULT-DOMAIN-3"),
+        ):
+            code = provision(
+                settings,
+                compute,
+                network,
+                identity,
+                sleep_fn=lambda _: None,
+                progress_fn=lambda event, message, details: events.append(event),
+            )
 
         self.assertEqual(code, 0)
         self.assertEqual(compute.launch_instance.call_count, 2)
-        first_ad = compute.launch_instance.call_args_list[0].args[0].availability_domain
-        second_ad = compute.launch_instance.call_args_list[1].args[0].availability_domain
+        first_details = compute.launch_instance.call_args_list[0].args[0]
+        second_details = compute.launch_instance.call_args_list[1].args[0]
+        first_ad = first_details.availability_domain
+        second_ad = second_details.availability_domain
         self.assertEqual((first_ad, second_ad), ("AD-1", "AD-2"))
+        self.assertEqual(first_details.fault_domain, "FAULT-DOMAIN-3")
+        self.assertEqual(second_details.fault_domain, "FAULT-DOMAIN-3")
+        self.assertIn("attempt", events)
+        self.assertIn("capacity", events)
+        self.assertIn("complete", events)
 
     def test_post_launch_capacity_error_does_not_launch_duplicate_instance(self) -> None:
         compute, network, identity = self._make_clients()
@@ -258,6 +291,65 @@ class ProvisionFlowTests(OciTestCase):
                 provision(settings, compute, network, identity)
 
         compute.launch_instance.assert_called_once()
+
+    def test_confirmed_terminated_false_start_retries_next_fault_domain(self) -> None:
+        compute, network, identity = self._make_clients()
+        compute.list_instances.return_value = _resp([])
+        compute.list_images.return_value = _resp(
+            [
+                SimpleNamespace(
+                    id="ocid1.image.ubuntu2404",
+                    display_name="Canonical-Ubuntu-24.04-aarch64-2026.01.01-0",
+                )
+            ]
+        )
+        identity.list_availability_domains.return_value = _resp(
+            [SimpleNamespace(name="AD-1"), SimpleNamespace(name="AD-2")]
+        )
+        network.get_subnet.return_value = _resp(
+            SimpleNamespace(id="ocid1.subnet.1", display_name="oc-box-subnet")
+        )
+        compute.launch_instance.side_effect = [
+            _resp(SimpleNamespace(id="ocid1.instance.false-start")),
+            _resp(SimpleNamespace(id="ocid1.instance.new")),
+        ]
+        compute.get_instance.side_effect = [
+            _resp(SimpleNamespace(lifecycle_state="PROVISIONING")),
+            _resp(SimpleNamespace(lifecycle_state="TERMINATED")),
+            _resp(SimpleNamespace(lifecycle_state="PROVISIONING")),
+        ]
+        running = SimpleNamespace(id="ocid1.instance.new", lifecycle_state="RUNNING")
+        compute.list_vnic_attachments.return_value = _resp(
+            [SimpleNamespace(lifecycle_state="ATTACHED", vnic_id="ocid1.vnic.new")]
+        )
+        network.get_vnic.return_value = _resp(
+            SimpleNamespace(public_ip="150.136.1.2", private_ip="10.0.0.10")
+        )
+        settings = load_settings({**BASE_ENV, "OCI_SUBNET_ID": "ocid1.subnet.1"})
+        events = []
+        sleeps = []
+
+        with (
+            patch(
+                "scripts.provision_vm.oci.wait_until",
+                side_effect=[MaximumWaitTimeExceeded(), _resp(running)],
+            ),
+            patch("scripts.provision_vm.random.choice", return_value="FAULT-DOMAIN-1"),
+        ):
+            result = provision(
+                settings,
+                compute,
+                network,
+                identity,
+                sleep_fn=sleeps.append,
+                progress_fn=lambda event, message, details: events.append(event),
+            )
+
+        self.assertEqual(result, 0)
+        self.assertEqual(compute.launch_instance.call_count, 2)
+        self.assertEqual(sleeps, [300])
+        self.assertIn("false_start", events)
+        self.assertEqual(compute.launch_instance.call_args_list[1].args[0].availability_domain, "AD-2")
 
     def test_provision_respects_fail_on_no_capacity_flag(self) -> None:
         compute, network, identity = self._make_clients()

@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: oc-box-provisioner
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn --workers 1 --threads 4 app:app
+    healthCheckPath: /healthz
+    envVars:
+      - key: OCI_REGION
+        value: ap-hyderabad-1
+      - key: SERVICE_RETRY_DELAY_SECONDS
+        value: "120"
+      - key: RATE_LIMIT_DELAY_SECONDS
+        value: "300"
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_CHAT_ID
+        sync: false
