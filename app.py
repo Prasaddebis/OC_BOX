@@ -174,6 +174,9 @@ def _record_progress(
         elif event == "micro_false_start":
             _state["micro_state"] = "retrying"
             level = "error"
+        elif event in {"micro_error", "micro_disabled"}:
+            _state["micro_state"] = "error"
+            level = "error"
         elif event == "micro_complete":
             # Micro ready does not complete provisioning: A1 hunting
             # continues until the hunter is migrated and Render stopped.

@@ -95,6 +95,9 @@ class ProvisionContext:
     availability_domains: list[str] | None = None
     images: dict[str, Any] = field(default_factory=dict)
     micro_reported: bool = False
+    # Set when the Micro launch fails non-retryably (e.g. service limit):
+    # stop trying the Micro in this process, keep hunting the A1.
+    micro_disabled: bool = False
 
 
 def _parse_bool(value: str | None, default: bool) -> bool:
@@ -726,6 +729,13 @@ def _try_launch(
                 "(status=%s, code=%s): %s",
                 label, ad, exc.status, exc.code, exc.message,
             )
+            report(
+                f"{event_prefix}error",
+                f"Non-retryable error launching {label} in {ad} "
+                f"({exc.status}/{exc.code}): {exc.message}",
+                {"availability_domain": ad, "status": str(exc.status),
+                 "code": exc.code or ""},
+            )
             raise
         LOG.info(
             "%s launch accepted! OCID=%s, AD=%s, waiting for RUNNING...",
@@ -918,19 +928,42 @@ def provision(
     subnet_id = context.subnet_id
 
     # 1) Free Micro hunter first (once it exists, this is skipped).
-    if settings.try_micro and micro_existing is None and micro_image is not None:
-        micro, micro_ad, _ = _try_launch(
-            settings, compute_client,
-            label="Micro", event_prefix="micro_",
-            display_name=settings.micro_display_name,
-            shape=settings.micro_shape,
-            boot_volume_size_in_gbs=settings.micro_boot_volume_size_in_gbs,
-            image_id=micro_image.id,
-            availability_domains=ads, subnet_id=subnet_id,
-            report=report, sleep_fn=sleep_fn,
-        )
-        if micro is not None:
-            report_micro(micro, micro_ad)
+    # A Micro failure must never kill A1 hunting: on a non-retryable
+    # Micro error, disable Micro tries for this process and continue.
+    if (
+        settings.try_micro
+        and not context.micro_disabled
+        and micro_existing is None
+        and micro_image is not None
+    ):
+        try:
+            micro, micro_ad, _ = _try_launch(
+                settings, compute_client,
+                label="Micro", event_prefix="micro_",
+                display_name=settings.micro_display_name,
+                shape=settings.micro_shape,
+                boot_volume_size_in_gbs=settings.micro_boot_volume_size_in_gbs,
+                image_id=micro_image.id,
+                availability_domains=ads, subnet_id=subnet_id,
+                report=report, sleep_fn=sleep_fn,
+            )
+        except ServiceError as exc:
+            if is_rate_limit_error(exc):
+                raise
+            context.micro_disabled = True
+            LOG.error(
+                "Micro hunting disabled for this process after "
+                "non-retryable error; A1 hunting continues."
+            )
+            report(
+                "micro_disabled",
+                "Micro hunting disabled after a non-retryable error; "
+                "A1 hunting continues. Check the Micro error above.",
+                {"status": str(exc.status), "code": exc.code or ""},
+            )
+        else:
+            if micro is not None:
+                report_micro(micro, micro_ad)
 
     # 2) The main prize: Ampere A1 2 OCPU / 12 GB.
     last_capacity_error: ServiceError | None = None

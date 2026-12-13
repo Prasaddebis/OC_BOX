@@ -549,6 +549,28 @@ class MicroProvisionTests(OciTestCase):
             "VM.Standard.A1.Flex",
         )
 
+    def test_micro_nonretryable_error_does_not_stop_a1(self) -> None:
+        compute, network, identity = self._clients([])
+        limit_err = ServiceError(
+            status=400, code="LimitExceeded", headers={},
+            message="standard-e2-micro-core-count limit exceeded",
+        )
+        capacity_err = ServiceError(
+            status=500, code="InternalError", headers={},
+            message="Out of host capacity.",
+        )
+        compute.launch_instance.side_effect = [limit_err, capacity_err]
+        events = []
+        code = provision(
+            self._settings(), compute, network, identity,
+            sleep_fn=lambda _: None,
+            progress_fn=lambda e, m, d: events.append(e),
+        )
+        self.assertEqual(code, 1)  # A1 capacity failure, service retries
+        self.assertIn("micro_error", events)
+        self.assertIn("micro_disabled", events)
+        self.assertEqual(compute.launch_instance.call_count, 2)
+
     def test_rate_limit_raises_for_longer_backoff(self) -> None:
         compute, network, identity = self._clients([])
         compute.launch_instance.side_effect = ServiceError(
