@@ -1,18 +1,23 @@
-# OC_BOX — Oracle Cloud Free Tier Ubuntu 24.04 ARM VM
+# OC_BOX — Oracle Cloud Free Tier Ubuntu 24.04 VMs
 
-OC_BOX is a feature-compatible implementation of the linked Render-based OCI provisioner, adapted for Hyderabad and Canonical Ubuntu 24.04. It provides a live Flask dashboard, continuous retries, randomized fault-domain selection, and optional Telegram notifications. A single-worker web service is designed to run on Render; GitHub Actions remains only for CI tests.
+OC_BOX hunts two Always Free VMs in Hyderabad: the main Ampere A1 box and the small Micro hunter box. It provides a live Flask dashboard, continuous retries, and optional Telegram notifications. A single-worker web service is designed to run on Render; GitHub Actions remains only for CI tests.
 
 ## VM specification
 
-| Setting | Value |
-| --- | --- |
-| OS image | Canonical Ubuntu 24.04 LTS, aarch64 |
-| Shape | `VM.Standard.A1.Flex` |
-| CPU and memory | 2 OCPUs, 12 GB RAM |
-| Boot volume | 150 GB |
-| Region | `ap-hyderabad-1` by default |
+| Setting | A1 (main prize) | Micro (hunter box) |
+| --- | --- | --- |
+| OS image | Canonical Ubuntu 24.04 LTS, aarch64 | Canonical Ubuntu 24.04 LTS, x86 |
+| Shape | `VM.Standard.A1.Flex` | `VM.Standard.E2.1.Micro` |
+| CPU and memory | 2 OCPUs, 12 GB RAM | 1 OCPU, 1 GB RAM |
+| Boot volume | 100 GB | 47 GB |
+| Display name | `oc-box-ubuntu-2404` | `oc-box-micro` |
+| Region | `ap-hyderabad-1` by default | same |
 
-The provisioner discovers the region's availability domains, chooses a fault domain for each launch attempt, and checks for an existing non-terminated VM named `oc-box-ubuntu-2404` before launching. On capacity errors it retries every 120 seconds by default; rate-limit responses use a separate 300-second delay. Once a VM is found or created, the service stops retrying.
+Boot volumes total 147 GB, inside the 200 GB Always Free storage pool.
+
+Each cycle the provisioner checks for existing non-terminated VMs with those names (one OCI list call), tries the Micro first if it is not obtained yet, then tries the A1. No fault domain is specified, so Oracle may place each VM anywhere in the availability domain — the widest capacity pool. Image, availability-domain and subnet lookups are cached per process to reduce OCI API calls. On capacity errors it retries every 120 seconds by default; rate-limit (HTTP 429) responses use a separate 300-second backoff.
+
+Getting the Micro does **not** complete provisioning: Telegram sends its public IP so the hunter can be migrated onto the Micro (which never sleeps), after which the Render service should be stopped. Until then, A1 hunting continues on Render. **Never run two hunters at the same time** — stop Render before starting the hunter on the Micro, or both could launch an A1. Once the A1 is found or created, the service stops retrying and Telegram sends its public IP. The public dashboard masks IPs and instance IDs; full details go to Telegram only.
 
 ## Deploy as a Render web service
 
@@ -34,6 +39,10 @@ The provisioner discovers the region's availability domains, chooses a fault dom
    | `OCI_AVAILABILITY_DOMAIN` | No | Pin one AD; otherwise ADs are discovered automatically |
    | `SERVICE_RETRY_DELAY_SECONDS` | No | Delay between full capacity cycles; defaults to `120` |
    | `RATE_LIMIT_DELAY_SECONDS` | No | Delay after OCI rate limiting; defaults to `300` |
+   | `TRY_MICRO` | No | Also hunt the free Micro hunter box; defaults to `true` |
+   | `VM_BOOT_VOLUME_GB` | No | A1 boot volume; defaults to `100` |
+   | `MICRO_BOOT_VOLUME_GB` | No | Micro boot volume; defaults to `47` |
+   | `MICRO_DISPLAY_NAME` | No | Micro VM name; defaults to `oc-box-micro` |
    | `TELEGRAM_BOT_TOKEN` | No | Telegram bot token for start and success notifications |
    | `TELEGRAM_CHAT_ID` | No | Telegram chat receiving notifications; set with the bot token |
 

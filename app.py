@@ -29,6 +29,11 @@ _state: dict[str, object] = {
     "false_starts": 0,
     "success": 0,
     "details": {},
+    "micro_state": "not_started",
+    "micro_attempts": 0,
+    "micro_fails": 0,
+    "micro_success": 0,
+    "micro_details": {},
     "logs": [],
 }
 
@@ -60,7 +65,7 @@ _DASHBOARD = """<!doctype html>
 </head>
 <body>
   <h1>OC_BOX Provisioning Dashboard</h1>
-  <div class="subtle">Oracle Cloud · Hyderabad · Ubuntu 24.04 · Ampere A1 Flex</div>
+  <div class="subtle">Oracle Cloud · Hyderabad · Ubuntu 24.04 · A1 Flex 2 OCPU / 12 GB + free Micro hunter</div>
   <section class="status">
     Status: <strong id="state">connecting</strong>
     <div id="message" class="subtle">Loading service status…</div>
@@ -69,12 +74,16 @@ _DASHBOARD = """<!doctype html>
     <div class="card"><span class="label">Launch attempts</span><span id="attempts" class="number">0</span></div>
     <div class="card"><span class="label">Capacity / transient errors</span><span id="fails" class="number">0</span></div>
     <div class="card"><span class="label">OCI false starts</span><span id="false_starts" class="number">0</span></div>
-    <div class="card"><span class="label">VM found or created</span><span id="success" class="number">0</span></div>
+    <div class="card"><span class="label">A1 VM found or created</span><span id="success" class="number">0</span></div>
+    <div class="card"><span class="label">Micro attempts</span><span id="micro_attempts" class="number">0</span></div>
+    <div class="card"><span class="label">Micro ready</span><span id="micro_success" class="number">0</span></div>
     <div class="card"><span class="label">Service uptime</span><span id="uptime" class="number">0s</span></div>
   </section>
   <section class="panel">
-    <h2>Provisioning details</h2>
-    <pre id="details" class="subtle">No VM details yet.</pre>
+    <h2>A1 provisioning details</h2>
+    <pre id="details" class="subtle">No A1 VM details yet.</pre>
+    <h2>Micro hunter details</h2>
+    <pre id="micro_details" class="subtle">Micro not obtained yet.</pre>
   </section>
   <section class="panel">
     <h2>Live activity</h2>
@@ -92,11 +101,16 @@ _DASHBOARD = """<!doctype html>
         document.getElementById('fails').textContent = data.fails;
         document.getElementById('false_starts').textContent = data.false_starts;
         document.getElementById('success').textContent = data.success;
+        document.getElementById('micro_attempts').textContent = data.micro_attempts;
+        document.getElementById('micro_success').textContent = data.micro_success;
         document.getElementById('uptime').textContent = data.uptime;
-        const details = data.details || {};
-        document.getElementById('details').textContent = Object.keys(details).length
-          ? Object.entries(details).map(([key, value]) => `${key}: ${value || 'not available'}`).join('\\n')
-          : 'No VM details yet.';
+        const renderDetails = (id, details, empty) => {
+          document.getElementById(id).textContent = Object.keys(details || {}).length
+            ? Object.entries(details).map(([key, value]) => `${key}: ${value || 'not available'}`).join('\\n')
+            : empty;
+        };
+        renderDetails('details', data.details, 'No A1 VM details yet.');
+        renderDetails('micro_details', data.micro_details, 'Micro not obtained yet.');
         const logs = document.getElementById('logs');
         logs.replaceChildren(...data.logs.map((entry) => {
           const line = document.createElement('div');
@@ -148,6 +162,26 @@ def _record_progress(
             level = "success"
         elif event == "launch_accepted":
             _state["state"] = "waiting"
+        elif event == "micro_attempt":
+            _state["micro_state"] = "launching"
+            _state["micro_attempts"] = int(_state["micro_attempts"]) + 1
+        elif event == "micro_capacity":
+            _state["micro_state"] = "retrying"
+            _state["micro_fails"] = int(_state["micro_fails"]) + 1
+            level = "warning"
+        elif event == "micro_launch_accepted":
+            _state["micro_state"] = "waiting"
+        elif event == "micro_false_start":
+            _state["micro_state"] = "retrying"
+            level = "error"
+        elif event == "micro_complete":
+            # Micro ready does not complete provisioning: A1 hunting
+            # continues until the hunter is migrated and Render stopped.
+            _state["micro_state"] = "complete"
+            if details and details.get("instance_id"):
+                _state["micro_success"] = 1
+                _state["micro_details"] = dict(details)
+            level = "success"
         elif event == "error":
             _state["state"] = "error"
             level = "error"
@@ -188,10 +222,23 @@ def _start_worker() -> None:
         _worker_thread.start()
 
 
+def _masked_details(details: Mapping[str, str]) -> dict[str, str]:
+    """Dashboard is public: never expose IPs or full instance IDs."""
+    masked = dict(details)
+    for key in ("public_ip", "private_ip"):
+        if masked.get(key):
+            masked[key] = "hidden (see Telegram)"
+    instance_id = masked.get("instance_id", "")
+    if len(instance_id) > 16:
+        masked["instance_id"] = instance_id[:16] + "…"
+    return masked
+
+
 def _state_snapshot() -> dict[str, object]:
     with _state_lock:
         snapshot = dict(_state)
-        snapshot["details"] = dict(_state["details"])
+        snapshot["details"] = _masked_details(_state["details"])
+        snapshot["micro_details"] = _masked_details(_state["micro_details"])
         snapshot["logs"] = list(_state["logs"])
     elapsed = max(0, int(time.time() - float(snapshot["start_time"])))
     days, remainder = divmod(elapsed, 86400)
@@ -221,4 +268,9 @@ def api_state():
 @app.get("/healthz")
 def health_check():
     _start_worker()
-    return jsonify({"service": "ok", "provisioning": _state_snapshot()["state"]})
+    snapshot = _state_snapshot()
+    return jsonify({
+        "service": "ok",
+        "provisioning": snapshot["state"],
+        "micro": snapshot["micro_state"],
+    })

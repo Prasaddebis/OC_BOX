@@ -13,6 +13,12 @@ services:
         value: "120"
       - key: RATE_LIMIT_DELAY_SECONDS
         value: "300"
+      - key: TRY_MICRO
+        value: "true"
+      - key: VM_BOOT_VOLUME_GB
+        value: "100"
+      - key: MICRO_BOOT_VOLUME_GB
+        value: "47"
       - key: TELEGRAM_BOT_TOKEN
         sync: false
       - key: TELEGRAM_CHAT_ID

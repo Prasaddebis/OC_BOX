@@ -20,10 +20,21 @@ class WebServiceTests(unittest.TestCase):
             "false_starts": 0,
             "success": 0,
             "details": {},
+            "micro_state": "not_started",
+            "micro_attempts": 0,
+            "micro_fails": 0,
+            "micro_success": 0,
+            "micro_details": {},
             "logs": [],
         })
         try:
             def finish_service(_env, progress_fn):
+                progress_fn(
+                    "micro_complete",
+                    "Micro is ready.",
+                    {"instance_id": "ocid1.instance.microtest123456",
+                     "public_ip": "129.153.10.20"},
+                )
                 progress_fn("complete", "VM is ready.", {"instance_id": "ocid1.instance.test"})
 
             with patch("app.run_provisioning_service", side_effect=finish_service) as run_service:
@@ -43,6 +54,13 @@ class WebServiceTests(unittest.TestCase):
                 self.assertEqual(run_service.call_count, 1)
                 self.assertEqual(status_response.json["state"], "complete")
                 self.assertEqual(status_response.json["success"], 1)
+                self.assertEqual(status_response.json["micro_state"], "complete")
+                self.assertEqual(status_response.json["micro_success"], 1)
+                # Public dashboard must not expose the Micro IP.
+                self.assertNotIn(
+                    "129.153.10.20",
+                    str(status_response.json["micro_details"]),
+                )
         finally:
             app._worker_thread = original_thread
             app._state.clear()

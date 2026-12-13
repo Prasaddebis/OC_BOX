@@ -3,10 +3,9 @@ from __future__ import annotations
 import base64
 import logging
 import os
-import random
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -35,7 +34,12 @@ DEFAULT_VM_DISPLAY_NAME = "oc-box-ubuntu-2404"
 DEFAULT_VM_SHAPE = "VM.Standard.A1.Flex"
 DEFAULT_OCPUS = 2.0
 DEFAULT_MEMORY_GB = 12.0
-DEFAULT_BOOT_VOLUME_GB = 150
+# 100 GB leaves room in the 200 GB Always Free storage pool for the
+# Micro hunter's 47 GB boot volume (100 + 47 = 147 GB).
+DEFAULT_BOOT_VOLUME_GB = 100
+DEFAULT_MICRO_DISPLAY_NAME = "oc-box-micro"
+DEFAULT_MICRO_SHAPE = "VM.Standard.E2.1.Micro"
+DEFAULT_MICRO_BOOT_VOLUME_GB = 47
 DEFAULT_OS_NAME = "Canonical Ubuntu"
 DEFAULT_OS_VERSION = "24.04"
 DEFAULT_VCN_NAME = "oc-box-vcn"
@@ -71,6 +75,26 @@ class ProvisionSettings:
     retry_delay_seconds: int = 60
     dry_run: bool = False
     fail_on_no_capacity: bool = True
+    # Also try to grab the free 1 GB Micro as an always-on hunter box.
+    # The A1 remains the main prize; provisioning only completes on A1.
+    try_micro: bool = True
+    micro_display_name: str = DEFAULT_MICRO_DISPLAY_NAME
+    micro_shape: str = DEFAULT_MICRO_SHAPE
+    micro_boot_volume_size_in_gbs: int = DEFAULT_MICRO_BOOT_VOLUME_GB
+
+
+@dataclass
+class ProvisionContext:
+    """Cache shared across service cycles to cut OCI API calls.
+
+    Image, availability-domain and subnet lookups used to run every
+    120-second cycle. They are now resolved once per process.
+    """
+
+    subnet_id: str | None = None
+    availability_domains: list[str] | None = None
+    images: dict[str, Any] = field(default_factory=dict)
+    micro_reported: bool = False
 
 
 def _parse_bool(value: str | None, default: bool) -> bool:
@@ -188,10 +212,15 @@ def load_settings(env: Mapping[str, str]) -> ProvisionSettings:
     ocpus = float(env.get("VM_OCPUS", "").strip() or DEFAULT_OCPUS)
     memory_in_gbs = float(env.get("VM_MEMORY_GB", "").strip() or DEFAULT_MEMORY_GB)
     boot_volume_size_in_gbs = int(env.get("VM_BOOT_VOLUME_GB", "").strip() or DEFAULT_BOOT_VOLUME_GB)
+    micro_boot_volume_size_in_gbs = int(
+        env.get("MICRO_BOOT_VOLUME_GB", "").strip() or DEFAULT_MICRO_BOOT_VOLUME_GB
+    )
     if ocpus <= 0 or memory_in_gbs <= 0:
         raise ValueError("VM_OCPUS and VM_MEMORY_GB must be positive numbers.")
-    if boot_volume_size_in_gbs < 50:
-        raise ValueError("VM_BOOT_VOLUME_GB must be at least 50 GB (OCI minimum).")
+    if boot_volume_size_in_gbs < 47:
+        raise ValueError("VM_BOOT_VOLUME_GB must be at least 47 GB (OCI minimum).")
+    if micro_boot_volume_size_in_gbs < 47:
+        raise ValueError("MICRO_BOOT_VOLUME_GB must be at least 47 GB (OCI minimum).")
 
     max_attempts = int(env.get("MAX_ATTEMPTS", "").strip() or 3)
     retry_delay_seconds = int(env.get("RETRY_DELAY_SECONDS", "").strip() or 60)
@@ -221,6 +250,11 @@ def load_settings(env: Mapping[str, str]) -> ProvisionSettings:
         retry_delay_seconds=retry_delay_seconds,
         dry_run=_parse_bool(env.get("DRY_RUN"), False),
         fail_on_no_capacity=_parse_bool(env.get("FAIL_ON_NO_CAPACITY"), True),
+        try_micro=_parse_bool(env.get("TRY_MICRO"), True),
+        micro_display_name=(
+            env.get("MICRO_DISPLAY_NAME", "").strip() or DEFAULT_MICRO_DISPLAY_NAME
+        ),
+        micro_boot_volume_size_in_gbs=micro_boot_volume_size_in_gbs,
     )
 
 
@@ -249,6 +283,26 @@ def find_existing_instance(
         if getattr(instance, "lifecycle_state", None) not in TERMINATED_STATES:
             return instance
     return None
+
+
+def find_existing_instances(
+    compute_client: oci.core.ComputeClient,
+    compartment_id: str,
+    display_names: Sequence[str],
+) -> dict[str, Any]:
+    """One list call for every target VM name (A1 + Micro)."""
+    wanted = set(display_names)
+    found: dict[str, Any] = {}
+    instances = oci.pagination.list_call_get_all_results(
+        compute_client.list_instances,
+        compartment_id=compartment_id,
+    ).data
+    for instance in instances:
+        name = getattr(instance, "display_name", None)
+        if name in wanted and name not in found:
+            if getattr(instance, "lifecycle_state", None) not in TERMINATED_STATES:
+                found[name] = instance
+    return found
 
 
 def get_instance_ips(
@@ -503,6 +557,10 @@ def ensure_public_subnet(
     return subnet.id
 
 
+def is_rate_limit_error(exc: ServiceError) -> bool:
+    return exc.status == 429 or (exc.code or "").lower() == "toomanyrequests"
+
+
 def is_retryable_capacity_error(exc: ServiceError) -> bool:
     message = (exc.message or "").lower()
     code = (exc.code or "").lower()
@@ -521,20 +579,32 @@ def build_launch_details(
     subnet_id: str,
     image_id: str,
     fault_domain: str | None = None,
+    display_name: str | None = None,
+    shape: str | None = None,
+    boot_volume_size_in_gbs: int | None = None,
 ) -> LaunchInstanceDetails:
+    shape = shape or settings.shape
+    # The Micro is a fixed shape: sending a shape_config can be rejected,
+    # so only flexible shapes (A1) get one. No fault domain is set by
+    # default, letting Oracle place the VM anywhere in the AD.
+    shape_config = None
+    if shape == settings.shape:
+        shape_config = LaunchInstanceShapeConfigDetails(
+            ocpus=settings.ocpus,
+            memory_in_gbs=settings.memory_in_gbs,
+        )
     return LaunchInstanceDetails(
         availability_domain=availability_domain,
         fault_domain=fault_domain,
         compartment_id=settings.compartment_id,
-        display_name=settings.vm_display_name,
-        shape=settings.shape,
-        shape_config=LaunchInstanceShapeConfigDetails(
-            ocpus=settings.ocpus,
-            memory_in_gbs=settings.memory_in_gbs,
-        ),
+        display_name=display_name or settings.vm_display_name,
+        shape=shape,
+        shape_config=shape_config,
         source_details=InstanceSourceViaImageDetails(
             image_id=image_id,
-            boot_volume_size_in_gbs=settings.boot_volume_size_in_gbs,
+            boot_volume_size_in_gbs=(
+                boot_volume_size_in_gbs or settings.boot_volume_size_in_gbs
+            ),
         ),
         create_vnic_details=CreateVnicDetails(
             subnet_id=subnet_id,
@@ -581,6 +651,121 @@ def _format_summary(
     return "\n".join(lines)
 
 
+def _try_launch(
+    settings: ProvisionSettings,
+    compute_client: oci.core.ComputeClient,
+    *,
+    label: str,
+    event_prefix: str,
+    display_name: str,
+    shape: str,
+    boot_volume_size_in_gbs: int,
+    image_id: str,
+    availability_domains: Sequence[str],
+    subnet_id: str,
+    report: Callable[[str, str, Mapping[str, str] | None], None],
+    sleep_fn: Any,
+    false_start_delay_seconds: int = 0,
+) -> tuple[Any | None, str | None, ServiceError | None]:
+    """Try each AD once. Returns (instance, ad, last_capacity_error).
+
+    Rate-limit errors are raised so the service loop can back off for
+    the longer rate-limit delay instead of the normal retry delay.
+    No fault domain is specified: Oracle may place the VM anywhere
+    in the availability domain, which is the widest capacity pool.
+    """
+    last_capacity_error: ServiceError | None = None
+    for ad in availability_domains:
+        LOG.info("Trying %s launch_instance in AD %s...", label, ad)
+        report(
+            f"{event_prefix}attempt",
+            f"Attempting {label} launch in {ad}.",
+            {"availability_domain": ad},
+        )
+        details = build_launch_details(
+            settings,
+            ad,
+            subnet_id,
+            image_id,
+            display_name=display_name,
+            shape=shape,
+            boot_volume_size_in_gbs=boot_volume_size_in_gbs,
+        )
+        try:
+            launched = compute_client.launch_instance(details).data
+        except ServiceError as exc:
+            if is_rate_limit_error(exc):
+                LOG.warning(
+                    "Rate limited launching %s in %s (status=%s, code=%s): %s",
+                    label, ad, exc.status, exc.code, exc.message,
+                )
+                report(
+                    f"{event_prefix}capacity",
+                    f"Rate limited launching {label} in {ad}: {exc.message}",
+                    {"availability_domain": ad, "status": str(exc.status),
+                     "code": exc.code or ""},
+                )
+                raise
+            if is_retryable_capacity_error(exc):
+                last_capacity_error = exc
+                LOG.warning(
+                    "Capacity/transient error launching %s in %s "
+                    "(status=%s, code=%s): %s",
+                    label, ad, exc.status, exc.code, exc.message,
+                )
+                report(
+                    f"{event_prefix}capacity",
+                    f"Capacity/transient error launching {label} in {ad}: "
+                    f"{exc.message}",
+                    {"availability_domain": ad, "status": str(exc.status),
+                     "code": exc.code or ""},
+                )
+                continue
+            LOG.error(
+                "Non-retryable OCI error launching %s in %s "
+                "(status=%s, code=%s): %s",
+                label, ad, exc.status, exc.code, exc.message,
+            )
+            raise
+        LOG.info(
+            "%s launch accepted! OCID=%s, AD=%s, waiting for RUNNING...",
+            label, launched.id, ad,
+        )
+        report(
+            f"{event_prefix}launch_accepted",
+            f"OCI accepted the {label} launch request in {ad}; "
+            "waiting for the VM to become RUNNING.",
+            {"instance_id": launched.id, "availability_domain": ad},
+        )
+        try:
+            instance = oci.wait_until(
+                compute_client,
+                compute_client.get_instance(launched.id),
+                "lifecycle_state",
+                "RUNNING",
+                max_wait_seconds=300,
+            ).data
+        except MaximumWaitTimeExceeded:
+            latest = compute_client.get_instance(launched.id).data
+            if latest.lifecycle_state not in TERMINATED_STATES:
+                raise
+            LOG.warning(
+                "OCI terminated the accepted %s launch %s before RUNNING.",
+                label, launched.id,
+            )
+            report(
+                f"{event_prefix}false_start",
+                f"OCI terminated the {label} launch in {ad} "
+                "before it became RUNNING.",
+                {"instance_id": launched.id, "availability_domain": ad},
+            )
+            if false_start_delay_seconds > 0:
+                sleep_fn(false_start_delay_seconds)
+            continue
+        return instance, ad, last_capacity_error
+    return None, None, last_capacity_error
+
+
 def provision(
     settings: ProvisionSettings,
     compute_client: oci.core.ComputeClient,
@@ -588,73 +773,126 @@ def provision(
     identity_client: oci.identity.IdentityClient,
     sleep_fn: Any = time.sleep,
     progress_fn: Callable[[str, str, Mapping[str, str] | None], None] | None = None,
+    context: ProvisionContext | None = None,
 ) -> int:
+    """One provisioning cycle.
+
+    Order: existing A1 wins (complete). Otherwise try the free Micro
+    hunter first (if enabled and not already present), then the A1.
+    Getting the Micro does NOT complete provisioning: the A1 is the
+    main prize, and the service keeps hunting it until Sai migrates
+    the hunter onto the Micro and stops this service himself.
+    """
+    context = context or ProvisionContext()
+
     def report(event: str, message: str, details: Mapping[str, str] | None = None) -> None:
         if progress_fn is not None:
             progress_fn(event, message, details)
 
-    existing = find_existing_instance(
-        compute_client,
-        settings.compartment_id,
-        settings.vm_display_name,
+    names = [settings.vm_display_name]
+    if settings.try_micro:
+        names.append(settings.micro_display_name)
+    existing = find_existing_instances(
+        compute_client, settings.compartment_id, names
     )
-    if existing is not None:
+    micro_existing = existing.get(settings.micro_display_name)
+
+    def report_micro(instance: Any, ad: str | None) -> None:
+        if context.micro_reported:
+            return
+        context.micro_reported = True
         pub_ip, priv_ip = get_instance_ips(
-            compute_client,
-            network_client,
-            settings.compartment_id,
-            existing.id,
+            compute_client, network_client,
+            settings.compartment_id, instance.id,
         )
         LOG.info(
-            "Instance %s already exists (OCID=%s, state=%s, public_ip=%s). Skipping creation.",
-            existing.display_name,
-            existing.id,
-            existing.lifecycle_state,
-            pub_ip,
+            "Micro hunter VM ready: %s (OCID=%s, state=%s, public_ip=%s).",
+            instance.display_name, instance.id,
+            instance.lifecycle_state, pub_ip,
+        )
+        report(
+            "micro_complete",
+            f"Micro hunter VM is ready: {instance.display_name} "
+            f"({instance.lifecycle_state}). Migrate the hunter onto it, "
+            "then stop the Render service. A1 hunting continues until then.",
+            {
+                "instance_id": instance.id,
+                "availability_domain": ad or getattr(
+                    instance, "availability_domain", "") or "",
+                "public_ip": pub_ip or "",
+                "private_ip": priv_ip or "",
+                "lifecycle_state": instance.lifecycle_state,
+            },
+        )
+
+    if micro_existing is not None:
+        report_micro(micro_existing, None)
+
+    a1_existing = existing.get(settings.vm_display_name)
+    if a1_existing is not None:
+        pub_ip, priv_ip = get_instance_ips(
+            compute_client, network_client,
+            settings.compartment_id, a1_existing.id,
+        )
+        LOG.info(
+            "Instance %s already exists (OCID=%s, state=%s, public_ip=%s). "
+            "Skipping creation.",
+            a1_existing.display_name, a1_existing.id,
+            a1_existing.lifecycle_state, pub_ip,
         )
         report(
             "complete",
-            f"Existing VM found: {existing.display_name} ({existing.lifecycle_state}).",
+            f"Existing VM found: {a1_existing.display_name} "
+            f"({a1_existing.lifecycle_state}).",
             {
-                "instance_id": existing.id,
+                "instance_id": a1_existing.id,
                 "public_ip": pub_ip or "",
                 "private_ip": priv_ip or "",
-                "lifecycle_state": existing.lifecycle_state,
+                "lifecycle_state": a1_existing.lifecycle_state,
             },
         )
         write_step_summary(
             _format_summary(
                 "OCI VM Already Exists (No Action Needed)",
                 settings,
-                image_id=getattr(existing, "image_id", None),
-                instance_id=existing.id,
-                availability_domain=getattr(existing, "availability_domain", None),
-                lifecycle_state=existing.lifecycle_state,
+                image_id=getattr(a1_existing, "image_id", None),
+                instance_id=a1_existing.id,
+                availability_domain=getattr(
+                    a1_existing, "availability_domain", None),
+                lifecycle_state=a1_existing.lifecycle_state,
                 public_ip=pub_ip,
                 private_ip=priv_ip,
-                notes="Provisioning is complete. You can stop the Render service if you no longer need it.",
+                notes="Provisioning is complete. You can stop the Render "
+                      "service if you no longer need it.",
             )
         )
         return 0
 
-    if settings.image_id:
-        image = compute_client.get_image(settings.image_id).data
-    else:
-        image = find_ubuntu_image(
-            compute_client,
-            settings.compartment_id,
-            settings.shape,
-            settings.os_name,
-            settings.os_version,
-        )
-    LOG.info("Selected image: %s (%s)", image.display_name, image.id)
+    def resolve_image(shape: str) -> Any:
+        if shape not in context.images:
+            if settings.image_id and shape == settings.shape:
+                context.images[shape] = compute_client.get_image(
+                    settings.image_id).data
+            else:
+                context.images[shape] = find_ubuntu_image(
+                    compute_client, settings.compartment_id, shape,
+                    settings.os_name, settings.os_version,
+                )
+            LOG.info("Selected %s image: %s (%s)", shape,
+                     context.images[shape].display_name,
+                     context.images[shape].id)
+        return context.images[shape]
 
-    ads = get_availability_domains(
-        identity_client,
-        settings.tenancy_id,
-        settings.availability_domain,
-    )
-    LOG.info("Target Availability Domains: %s", ads)
+    if context.availability_domains is None:
+        context.availability_domains = get_availability_domains(
+            identity_client, settings.tenancy_id,
+            settings.availability_domain,
+        )
+        LOG.info("Target Availability Domains: %s",
+                 context.availability_domains)
+    ads = context.availability_domains
+    a1_image = resolve_image(settings.shape)
+    micro_image = resolve_image(settings.micro_shape) if settings.try_micro else None
 
     if settings.dry_run:
         LOG.info("DRY_RUN=true: skipping network creation and instance launch.")
@@ -663,107 +901,67 @@ def provision(
             _format_summary(
                 "OCI Dry Run Succeeded",
                 settings,
-                image_name=image.display_name,
-                image_id=image.id,
+                image_name=a1_image.display_name,
+                image_id=a1_image.id,
                 availability_domain=", ".join(ads),
-                notes="Credentials, image lookup, and availability domain discovery succeeded. No resources were created.",
+                notes="Credentials, image lookup, and availability domain "
+                      "discovery succeeded. No resources were created.",
             )
         )
         return 0
 
-    subnet_id = ensure_public_subnet(
-        network_client,
-        settings.compartment_id,
-        settings.subnet_id,
-        settings.open_tcp_ports,
-    )
+    if context.subnet_id is None:
+        context.subnet_id = ensure_public_subnet(
+            network_client, settings.compartment_id,
+            settings.subnet_id, settings.open_tcp_ports,
+        )
+    subnet_id = context.subnet_id
 
+    # 1) Free Micro hunter first (once it exists, this is skipped).
+    if settings.try_micro and micro_existing is None and micro_image is not None:
+        micro, micro_ad, _ = _try_launch(
+            settings, compute_client,
+            label="Micro", event_prefix="micro_",
+            display_name=settings.micro_display_name,
+            shape=settings.micro_shape,
+            boot_volume_size_in_gbs=settings.micro_boot_volume_size_in_gbs,
+            image_id=micro_image.id,
+            availability_domains=ads, subnet_id=subnet_id,
+            report=report, sleep_fn=sleep_fn,
+        )
+        if micro is not None:
+            report_micro(micro, micro_ad)
+
+    # 2) The main prize: Ampere A1 2 OCPU / 12 GB.
     last_capacity_error: ServiceError | None = None
     for attempt in range(1, settings.max_attempts + 1):
         LOG.info("Provision attempt %d/%d", attempt, settings.max_attempts)
-        for ad in ads:
-            fault_domain = random.choice(("FAULT-DOMAIN-1", "FAULT-DOMAIN-2", "FAULT-DOMAIN-3"))
-            LOG.info("Trying launch_instance in AD %s, %s...", ad, fault_domain)
-            report(
-                "attempt",
-                f"Attempting launch in {ad}, {fault_domain}.",
-                {"availability_domain": ad, "fault_domain": fault_domain},
-            )
-            details = build_launch_details(settings, ad, subnet_id, image.id, fault_domain)
-            try:
-                launched = compute_client.launch_instance(details).data
-            except ServiceError as exc:
-                if is_retryable_capacity_error(exc):
-                    last_capacity_error = exc
-                    LOG.warning(
-                        "Capacity/transient error in %s (status=%s, code=%s): %s",
-                        ad,
-                        exc.status,
-                        exc.code,
-                        exc.message,
-                    )
-                    report(
-                        "capacity",
-                        f"Capacity/transient error in {ad}: {exc.message}",
-                        {"availability_domain": ad, "status": str(exc.status), "code": exc.code or ""},
-                    )
-                    continue
-                LOG.error(
-                    "Non-retryable OCI error in %s (status=%s, code=%s): %s",
-                    ad,
-                    exc.status,
-                    exc.code,
-                    exc.message,
-                )
-                raise
-            LOG.info(
-                "Instance launch accepted! OCID=%s, AD=%s, waiting for RUNNING state...",
-                launched.id,
-                ad,
-            )
-            report(
-                "launch_accepted",
-                f"OCI accepted the launch request in {ad}; waiting for the VM to become RUNNING.",
-                {"instance_id": launched.id, "availability_domain": ad},
-            )
-            try:
-                instance = oci.wait_until(
-                    compute_client,
-                    compute_client.get_instance(launched.id),
-                    "lifecycle_state",
-                    "RUNNING",
-                    max_wait_seconds=300,
-                ).data
-            except MaximumWaitTimeExceeded:
-                latest = compute_client.get_instance(launched.id).data
-                if latest.lifecycle_state not in TERMINATED_STATES:
-                    raise
-                LOG.warning("OCI terminated the accepted launch %s before it became RUNNING.", launched.id)
-                report(
-                    "false_start",
-                    f"OCI terminated the launch in {ad} before it became RUNNING.",
-                    {"instance_id": launched.id, "availability_domain": ad},
-                )
-                sleep_fn(300)
-                continue
+        instance, ad, last_capacity_error = _try_launch(
+            settings, compute_client,
+            label="A1", event_prefix="",
+            display_name=settings.vm_display_name,
+            shape=settings.shape,
+            boot_volume_size_in_gbs=settings.boot_volume_size_in_gbs,
+            image_id=a1_image.id,
+            availability_domains=ads, subnet_id=subnet_id,
+            report=report, sleep_fn=sleep_fn,
+            false_start_delay_seconds=300,
+        )
+        if instance is not None:
             pub_ip, priv_ip = get_instance_ips(
-                compute_client,
-                network_client,
-                settings.compartment_id,
-                instance.id,
+                compute_client, network_client,
+                settings.compartment_id, instance.id,
             )
             LOG.info(
                 "VM is RUNNING! OCID=%s PublicIP=%s PrivateIP=%s",
-                instance.id,
-                pub_ip,
-                priv_ip,
+                instance.id, pub_ip, priv_ip,
             )
             report(
                 "complete",
                 f"VM is RUNNING in {ad}.",
                 {
                     "instance_id": instance.id,
-                    "availability_domain": ad,
+                    "availability_domain": ad or "",
                     "public_ip": pub_ip or "",
                     "private_ip": priv_ip or "",
                     "lifecycle_state": instance.lifecycle_state,
@@ -773,8 +971,8 @@ def provision(
                 _format_summary(
                     "OCI Free Tier Ubuntu 24.04 ARM VM Created",
                     settings,
-                    image_name=image.display_name,
-                    image_id=image.id,
+                    image_name=a1_image.display_name,
+                    image_id=a1_image.id,
                     instance_id=instance.id,
                     availability_domain=ad,
                     lifecycle_state=instance.lifecycle_state,
@@ -783,31 +981,32 @@ def provision(
                 )
             )
             return 0
-
         if attempt < settings.max_attempts and settings.retry_delay_seconds > 0:
-            LOG.info("Waiting %ds before next capacity retry...", settings.retry_delay_seconds)
+            LOG.info("Waiting %ds before next capacity retry...",
+                     settings.retry_delay_seconds)
             sleep_fn(settings.retry_delay_seconds)
 
-    err_detail = last_capacity_error.message if last_capacity_error else "Unknown capacity error"
+    err_detail = (last_capacity_error.message
+                  if last_capacity_error else "Unknown capacity error")
     LOG.warning(
         "Out of host capacity after %d attempt(s) across %d AD(s): %s",
-        settings.max_attempts,
-        len(ads),
-        err_detail,
+        settings.max_attempts, len(ads), err_detail,
     )
     report(
         "capacity_exhausted",
-        f"All {settings.max_attempts} configured attempt cycle(s) hit capacity errors.",
+        f"All {settings.max_attempts} configured attempt cycle(s) "
+        "hit capacity errors.",
         {"message": err_detail},
     )
     write_step_summary(
         _format_summary(
             "OCI Out of Host Capacity (Will Retry on Next Cycle)",
             settings,
-            image_name=image.display_name,
-            image_id=image.id,
+            image_name=a1_image.display_name,
+            image_id=a1_image.id,
             availability_domain=", ".join(ads),
-            notes=f"All {settings.max_attempts} attempt(s) hit OCI capacity limits: `{err_detail}`",
+            notes=f"All {settings.max_attempts} attempt(s) hit OCI "
+                  f"capacity limits: `{err_detail}`",
         )
     )
     return 1 if settings.fail_on_no_capacity else 0

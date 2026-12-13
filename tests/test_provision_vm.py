@@ -34,6 +34,8 @@ BASE_ENV = {
     "OCI_REGION": "us-ashburn-1",
     "OCI_PRIVATE_KEY": SAMPLE_PEM,
     "SSH_PUBLIC_KEY": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyForUnitTests user@host",
+    # Existing A1 flow tests opt out; Micro has its own tests below.
+    "TRY_MICRO": "false",
 }
 
 
@@ -88,11 +90,16 @@ class ConfigAndSettingsTests(OciTestCase):
         self.assertEqual(config["key_content"], SAMPLE_PEM)
 
     def test_load_settings_defaults_match_requested_free_tier_spec(self) -> None:
-        settings = load_settings(BASE_ENV)
+        env = {k: v for k, v in BASE_ENV.items() if k != "TRY_MICRO"}
+        settings = load_settings(env)
         self.assertEqual(settings.shape, "VM.Standard.A1.Flex")
         self.assertEqual(settings.ocpus, 2.0)
         self.assertEqual(settings.memory_in_gbs, 12.0)
-        self.assertEqual(settings.boot_volume_size_in_gbs, 150)
+        self.assertEqual(settings.boot_volume_size_in_gbs, 100)
+        self.assertTrue(settings.try_micro)
+        self.assertEqual(settings.micro_shape, "VM.Standard.E2.1.Micro")
+        self.assertEqual(settings.micro_boot_volume_size_in_gbs, 47)
+        self.assertEqual(settings.micro_display_name, "oc-box-micro")
         self.assertEqual(settings.os_name, "Canonical Ubuntu")
         self.assertEqual(settings.os_version, "24.04")
         self.assertEqual(settings.compartment_id, BASE_ENV["OCI_TENANCY_OCID"])
@@ -137,15 +144,14 @@ class ImageAndLaunchDetailsTests(OciTestCase):
             availability_domain="Uocm:US-ASHBURN-AD-1",
             subnet_id="ocid1.subnet.oc1..test",
             image_id="ocid1.image.oc1..ubuntu2404",
-            fault_domain="FAULT-DOMAIN-2",
         )
         self.assertEqual(details.shape, "VM.Standard.A1.Flex")
         self.assertEqual(details.shape_config.ocpus, 2.0)
         self.assertEqual(details.shape_config.memory_in_gbs, 12.0)
-        self.assertEqual(details.source_details.boot_volume_size_in_gbs, 150)
+        self.assertEqual(details.source_details.boot_volume_size_in_gbs, 100)
         self.assertEqual(details.source_details.image_id, "ocid1.image.oc1..ubuntu2404")
         self.assertEqual(details.metadata["ssh_authorized_keys"], settings.ssh_public_key)
-        self.assertEqual(details.fault_domain, "FAULT-DOMAIN-2")
+        self.assertIsNone(details.fault_domain)
 
 
 class ProvisionFlowTests(OciTestCase):
@@ -227,7 +233,6 @@ class ProvisionFlowTests(OciTestCase):
         events = []
         with (
             patch("scripts.provision_vm.oci.wait_until", return_value=_resp(running)),
-            patch("scripts.provision_vm.random.choice", return_value="FAULT-DOMAIN-3"),
         ):
             code = provision(
                 settings,
@@ -245,8 +250,8 @@ class ProvisionFlowTests(OciTestCase):
         first_ad = first_details.availability_domain
         second_ad = second_details.availability_domain
         self.assertEqual((first_ad, second_ad), ("AD-1", "AD-2"))
-        self.assertEqual(first_details.fault_domain, "FAULT-DOMAIN-3")
-        self.assertEqual(second_details.fault_domain, "FAULT-DOMAIN-3")
+        self.assertIsNone(first_details.fault_domain)
+        self.assertIsNone(second_details.fault_domain)
         self.assertIn("attempt", events)
         self.assertIn("capacity", events)
         self.assertIn("complete", events)
@@ -292,7 +297,7 @@ class ProvisionFlowTests(OciTestCase):
 
         compute.launch_instance.assert_called_once()
 
-    def test_confirmed_terminated_false_start_retries_next_fault_domain(self) -> None:
+    def test_confirmed_terminated_false_start_retries_next_ad(self) -> None:
         compute, network, identity = self._make_clients()
         compute.list_instances.return_value = _resp([])
         compute.list_images.return_value = _resp(
@@ -334,7 +339,6 @@ class ProvisionFlowTests(OciTestCase):
                 "scripts.provision_vm.oci.wait_until",
                 side_effect=[MaximumWaitTimeExceeded(), _resp(running)],
             ),
-            patch("scripts.provision_vm.random.choice", return_value="FAULT-DOMAIN-1"),
         ):
             result = provision(
                 settings,
@@ -380,6 +384,7 @@ class ProvisionFlowTests(OciTestCase):
             region="us-ashburn-1",
             ssh_public_key=BASE_ENV["SSH_PUBLIC_KEY"],
             subnet_id="ocid1.subnet.1",
+            try_micro=False,
             max_attempts=2,
             retry_delay_seconds=5,
         )
@@ -450,6 +455,110 @@ class ProvisionFlowTests(OciTestCase):
         self.assertEqual(code, 0)
         network.create_vcn.assert_not_called()
         compute.launch_instance.assert_not_called()
+
+
+class MicroProvisionTests(OciTestCase):
+    def _clients(self, existing):
+        compute, network, identity = MagicMock(), MagicMock(), MagicMock()
+        compute.list_instances.return_value = _resp(existing)
+        compute.list_images.return_value = _resp(
+            [SimpleNamespace(id="ocid1.image.ubuntu2404",
+                             display_name="Canonical-Ubuntu-24.04-2026.01.01-0")]
+        )
+        identity.list_availability_domains.return_value = _resp(
+            [SimpleNamespace(name="AD-1")]
+        )
+        network.get_subnet.return_value = _resp(
+            SimpleNamespace(id="ocid1.subnet.1", display_name="oc-box-subnet")
+        )
+        compute.list_vnic_attachments.return_value = _resp(
+            [SimpleNamespace(lifecycle_state="ATTACHED", vnic_id="ocid1.vnic.1")]
+        )
+        network.get_vnic.return_value = _resp(
+            SimpleNamespace(public_ip="129.153.10.20", private_ip="10.0.0.5")
+        )
+        return compute, network, identity
+
+    def _settings(self):
+        return load_settings(
+            {**BASE_ENV, "TRY_MICRO": "true", "OCI_SUBNET_ID": "ocid1.subnet.1",
+             "MAX_ATTEMPTS": "1", "RETRY_DELAY_SECONDS": "0"}
+        )
+
+    def test_micro_launched_first_then_a1_still_hunted(self) -> None:
+        compute, network, identity = self._clients([])
+        capacity_err = ServiceError(
+            status=500, code="InternalError", headers={},
+            message="Out of host capacity.",
+        )
+        compute.launch_instance.side_effect = [
+            _resp(SimpleNamespace(id="ocid1.instance.micro")),
+            capacity_err,
+        ]
+        compute.get_instance.return_value = _resp(
+            SimpleNamespace(id="ocid1.instance.micro", lifecycle_state="PROVISIONING")
+        )
+        running_micro = SimpleNamespace(
+            id="ocid1.instance.micro", display_name="oc-box-micro",
+            lifecycle_state="RUNNING",
+        )
+        events = []
+        with patch("scripts.provision_vm.oci.wait_until",
+                   return_value=_resp(running_micro)):
+            code = provision(
+                self._settings(), compute, network, identity,
+                sleep_fn=lambda _: None,
+                progress_fn=lambda e, m, d: events.append(e),
+            )
+        # Micro obtained but A1 capacity failed: not complete, keep hunting.
+        self.assertEqual(code, 1)
+        self.assertIn("micro_complete", events)
+        self.assertNotIn("complete", events)
+        micro_details = compute.launch_instance.call_args_list[0].args[0]
+        a1_details = compute.launch_instance.call_args_list[1].args[0]
+        self.assertEqual(micro_details.shape, "VM.Standard.E2.1.Micro")
+        self.assertEqual(micro_details.display_name, "oc-box-micro")
+        self.assertEqual(micro_details.source_details.boot_volume_size_in_gbs, 47)
+        self.assertIsNone(micro_details.shape_config)
+        self.assertIsNone(micro_details.fault_domain)
+        self.assertEqual(a1_details.shape, "VM.Standard.A1.Flex")
+        self.assertEqual(a1_details.source_details.boot_volume_size_in_gbs, 100)
+
+    def test_existing_micro_is_not_relaunched(self) -> None:
+        existing = [SimpleNamespace(
+            id="ocid1.instance.micro", display_name="oc-box-micro",
+            lifecycle_state="RUNNING", availability_domain="AD-1",
+        )]
+        compute, network, identity = self._clients(existing)
+        compute.launch_instance.side_effect = ServiceError(
+            status=500, code="InternalError", headers={},
+            message="Out of host capacity.",
+        )
+        events = []
+        code = provision(
+            self._settings(), compute, network, identity,
+            sleep_fn=lambda _: None,
+            progress_fn=lambda e, m, d: events.append(e),
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("micro_complete", events)
+        # Only the A1 launch was attempted.
+        self.assertEqual(compute.launch_instance.call_count, 1)
+        self.assertEqual(
+            compute.launch_instance.call_args_list[0].args[0].shape,
+            "VM.Standard.A1.Flex",
+        )
+
+    def test_rate_limit_raises_for_longer_backoff(self) -> None:
+        compute, network, identity = self._clients([])
+        compute.launch_instance.side_effect = ServiceError(
+            status=429, code="TooManyRequests", headers={},
+            message="Too many requests.",
+        )
+        with self.assertRaises(ServiceError):
+            provision(self._settings(), compute, network, identity,
+                      sleep_fn=lambda _: None)
+        self.assertEqual(compute.launch_instance.call_count, 1)
 
 
 class NetworkSetupTests(OciTestCase):
